@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Aether Drift: Turbo Edition</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #020205; font-family: 'Inter', sans-serif; }
+        #ui {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            display: flex; flex-direction: column; align-items: center; justify-content: center;
+            color: #00f2ff; pointer-events: none; z-index: 10;
+        }
+        #score { font-size: 120px; font-weight: 200; margin: 0; opacity: 0.3; }
+        #msg { font-size: 14px; letter-spacing: 10px; text-transform: uppercase; color: #fff; }
+        #status { position: absolute; bottom: 20px; left: 20px; color: #333; font-size: 10px; }
+        video { display: none; }
+        #overlay {
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            background: #000; display: flex; flex-direction: column;
+            align-items: center; justify-content: center; color: white; z-index: 100;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="overlay">
+        <p id="loading-text" style="letter-spacing: 5px;">SYNCING SENSORS...</p>
+    </div>
+
+    <div id="ui">
+        <h1 id="score">0</h1>
+        <p id="msg">PINCH TO PULSE</p>
+    </div>
+
+    <div id="status">INIT_SEQUENTIAL_SYNC</div>
+    <video id="webcam" autoplay playsinline></video>
+    <div id="container"></div>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0";
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+        let scene, camera, renderer, composer, bloomPass, bird, handLandmarker, video;
+        let pipes = [], score = 0, birdVel = 0, gameActive = false, lastPinch = false;
+        
+        // --- TUNED FAST PHYSICS ---
+        const PIPE_SPEED = 0.22;    // Increased for speed
+        const GRAVITY = 0.012;      // Heavier fall feel
+        const JUMP_FORCE = 0.28;    // Matches high gravity
+        const LIMIT_Y = 12;
+        const SPAWN_RATE = 1400;    // Faster obstacle arrival
+
+        async function init() {
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x020205, 0.015);
+            
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.z = 18;
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.toneMapping = THREE.ACESFilmicToneMapping;
+            document.getElementById('container').appendChild(renderer.domElement);
+
+            const renderScene = new RenderPass(scene, camera);
+            bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.2, 0.4, 0.85);
+            composer = new EffectComposer(renderer);
+            composer.addPass(renderScene);
+            composer.addPass(bloomPass);
+
+            scene.add(new THREE.AmbientLight(0xffffff, 0.3));
+            const pointLight = new THREE.PointLight(0x00f2ff, 100, 50);
+            pointLight.position.set(-5, 5, 5);
+            scene.add(pointLight);
+
+            const grid = new THREE.GridHelper(100, 50, 0x00f2ff, 0x050510);
+            grid.position.y = -LIMIT_Y;
+            scene.add(grid);
+
+            // Bird with Fast Motion Material
+            const birdGeo = new THREE.OctahedronGeometry(0.7, 0);
+            const birdMat = new THREE.MeshStandardMaterial({ 
+                color: 0x00f2ff, 
+                emissive: 0x00f2ff, 
+                emissiveIntensity: 2,
+                metalness: 1,
+                roughness: 0
+            });
+            bird = new THREE.Mesh(birdGeo, birdMat);
+            bird.position.set(-8, 0, 0);
+            scene.add(bird);
+
+            try {
+                const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0/wasm");
+                handLandmarker = await HandLandmarker.createFromOptions(vision, {
+                    baseOptions: { modelAssetPath: `https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task`, delegate: "GPU" },
+                    runningMode: "VIDEO", numHands: 1
+                });
+                
+                video = document.getElementById("webcam");
+                const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+                video.srcObject = stream;
+                video.onloadeddata = () => {
+                    document.getElementById('overlay').style.display = 'none';
+                    gameActive = true;
+                    setInterval(spawnPipe, SPAWN_RATE);
+                    renderLoop();
+                };
+            } catch (err) {
+                document.getElementById('loading-text').innerText = "LINK FAILED: CHECK CAMERA";
+            }
+        }
+
+        function spawnPipe() {
+            if (!gameActive) return;
+            const gap = 7.5, offset = (Math.random()-0.5)*8;
+            const pipeGeo = new THREE.BoxGeometry(1.2, 30, 1.2);
+            const pipeMat = new THREE.MeshStandardMaterial({ color: 0x000a0f, emissive: 0x00f2ff, emissiveIntensity: 0.1 });
+
+            const t = new THREE.Mesh(pipeGeo, pipeMat); t.position.set(25, 15 + gap/2 + offset, 0);
+            const b = new THREE.Mesh(pipeGeo, pipeMat); b.position.set(25, -15 - gap/2 + offset, 0);
+            
+            pipes.push({ t, b, passed: false });
+            scene.add(t, b);
+        }
+
+        function resetGame() {
+            gameActive = false;
+            bird.material.emissive.setHex(0xff0000);
+            setTimeout(() => location.reload(), 800);
+        }
+
+        function renderLoop() {
+            const results = handLandmarker.detectForVideo(video, performance.now());
+            const status = document.getElementById('status');
+
+            if (results.landmarks && results.landmarks.length > 0) {
+                status.innerText = "LINK_STABLE_100%";
+                const thumb = results.landmarks[0][4], index = results.landmarks[0][8];
+                const pinch = Math.hypot(thumb.x - index.x, thumb.y - index.y) < 0.05;
+
+                if (pinch && !lastPinch) {
+                    birdVel = JUMP_FORCE;
+                    bird.scale.set(1.6, 0.7, 1.6); // Visual squash on jump
+                    bloomPass.strength = 2.5; // Flash glow on jump
+                }
+                lastPinch = pinch;
+            }
+
+            if (gameActive) {
+                birdVel -= GRAVITY; 
+                bird.position.y += birdVel;
+                bird.scale.lerp(new THREE.Vector3(1, 1, 1), 0.15); // Smooth lerp back
+                bird.rotation.y += 0.08; // Faster rotation
+                bloomPass.strength = THREE.MathUtils.lerp(bloomPass.strength, 1.2, 0.1);
+
+                if (bird.position.y < -LIMIT_Y || bird.position.y > LIMIT_Y) {
+                    resetGame();
+                }
+
+                pipes.forEach((p, i) => {
+                    p.t.position.x -= PIPE_SPEED; // Tighter movement
+                    p.b.position.x -= PIPE_SPEED;
+                    
+                    if (!p.passed && p.t.position.x < bird.position.x) {
+                        p.passed = true; score++; document.getElementById('score').innerText = score;
+                    }
+
+                    const bB = new THREE.Box3().setFromObject(bird);
+                    if (bB.intersectsBox(new THREE.Box3().setFromObject(p.t)) || bB.intersectsBox(new THREE.Box3().setFromObject(p.b))) {
+                        resetGame();
+                    }
+                });
+            }
+
+            composer.render();
+            requestAnimationFrame(renderLoop);
+        }
+
+        init();
+    </script>
+</body>
+</html>
